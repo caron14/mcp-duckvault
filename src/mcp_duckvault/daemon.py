@@ -23,12 +23,23 @@ from watchdog.events import FileSystemEventHandler
 from watchdog.observers import Observer
 
 from .db_manager import DatabaseManager
-from .errors import DuckVaultError
+from .errors import DuckVaultError, with_hint
 from .indexer import EmbeddingModel, VaultIndexer
 from .mcp_server import create_mcp_server
 from .vault_identity import VaultLayout, model_cache_path
 
 logger = logging.getLogger(__name__)
+
+
+def _package_version() -> str:
+    try:
+        from importlib.metadata import version as _v
+
+        return _v("mcp-duckvault")
+    except Exception:
+        return "unknown"
+
+
 RPC_PROTOCOL_VERSION = 1
 MAX_REQUEST_BYTES = 1024 * 1024
 MAX_RESPONSE_BYTES = 16 * 1024 * 1024
@@ -109,6 +120,8 @@ class DaemonClient:
                 str(error.get("code", "DAEMON_ERROR")),
                 str(error.get("message", "Daemon request failed.")),
                 retryable=bool(error.get("retryable", False)),
+                hint=error.get("hint"),
+                next_action=error.get("next_action"),
             )
         return response.get("result")
 
@@ -201,17 +214,24 @@ class DaemonWorker:
     def submit(self, operation: str, params: dict[str, object], timeout: float = 300.0) -> Any:
         state = self.snapshot()["state"]
         if state in {"starting", "preparing"}:
-            raise DuckVaultError(
-                "DAEMON_NOT_READY", "DuckVault daemon is preparing.", retryable=True
+            raise with_hint(
+                DuckVaultError("DAEMON_NOT_READY", "DuckVault daemon is preparing.", retryable=True)
             )
         if state in {"reindex_required", "reindex_failed"} and (
             operation == "sync" or operation.startswith("tool:")
         ):
-            raise DuckVaultError(
-                "REINDEX_REQUIRED",
-                f"The Vault index must be rebuilt with 'duckvault reindex "
-                f"{self.layout.identity.normalized_path}'.",
-                retryable=True,
+            raise with_hint(
+                DuckVaultError(
+                    "REINDEX_REQUIRED",
+                    f"The Vault index must be rebuilt: stop the daemon, then run "
+                    f"'duckvault reindex {self.layout.identity.normalized_path}'.",
+                    retryable=True,
+                    hint=(
+                        "Run: duckvault daemon stop "
+                        f"{self.layout.identity.normalized_path} && duckvault reindex "
+                        f"{self.layout.identity.normalized_path}"
+                    ),
+                )
             )
         if state == "failed":
             raise DuckVaultError("DAEMON_FAILED", "DuckVault daemon initialization failed.")
@@ -260,6 +280,10 @@ class DaemonWorker:
         self._observer.start()
         return db, indexer, mcp
 
+    @staticmethod
+    def _is_reindex_blocked(db: DatabaseManager) -> bool:
+        return db._config("index_state") in {"reindex_required", "reindex_failed"}
+
     def _run(self) -> None:
         try:
             db, indexer, mcp = self._initialize()
@@ -279,36 +303,56 @@ class DaemonWorker:
                         self._pending_paths.discard((operation, str(params["path"])))
                 try:
                     if operation == "sync":
-                        self.set_state("syncing")
-                        configured_limit = params.get("max_file_size")
-                        if configured_limit is not None:
-                            configured_limit = int(configured_limit)
-                            if configured_limit < 1:
-                                raise DuckVaultError(
-                                    "INVALID_ARGUMENT", "max_file_size must be positive."
+                        if self._is_reindex_blocked(db):
+                            self.set_index_status(db.status())
+                            self.set_state("reindex_required")
+                            result = {"status": "reindex_required"}
+                        else:
+                            self.set_state("syncing")
+                            configured_limit = params.get("max_file_size")
+                            if configured_limit is not None:
+                                configured_limit = int(configured_limit)
+                                if configured_limit < 1:
+                                    raise DuckVaultError(
+                                        "INVALID_ARGUMENT", "max_file_size must be positive."
+                                    )
+                                indexer.max_file_size = configured_limit
+                            result = indexer.full_sync().as_dict()
+                            self.set_index_status(db.status())
+                            if self._is_reindex_blocked(db):
+                                self.set_state("reindex_required")
+                            else:
+                                self.set_state(
+                                    "ready" if result["status"] == "complete" else "degraded"
                                 )
-                            indexer.max_file_size = configured_limit
-                        result = indexer.full_sync().as_dict()
-                        self.set_index_status(db.status())
-                        self.set_state("ready" if result["status"] == "complete" else "degraded")
                     elif operation == "status":
                         result = self.status_snapshot()
                     elif operation == "index_file":
-                        result = indexer.index_file(str(params["path"])).as_dict()
-                        if result["status"] == "failed":
-                            db.set_config("index_state", "degraded")
-                            self.set_state("degraded")
-                        elif not db.status(failure_limit=1)["failures"]:
-                            db.set_config("index_state", "ready")
-                            self.set_state("ready")
-                        self.set_index_status(db.status())
+                        if self._is_reindex_blocked(db):
+                            self.set_state("reindex_required")
+                            self.set_index_status(db.status())
+                            result = {"status": "reindex_required"}
+                        else:
+                            result = indexer.index_file(str(params["path"])).as_dict()
+                            if result["status"] == "failed":
+                                db.set_config("index_state", "degraded")
+                                self.set_state("degraded")
+                            elif not db.status(failure_limit=1)["failures"]:
+                                db.set_config("index_state", "ready")
+                                self.set_state("ready")
+                            self.set_index_status(db.status())
                     elif operation == "delete_file":
-                        indexer.delete_file(str(params["path"]))
-                        if not db.status(failure_limit=1)["failures"]:
-                            db.set_config("index_state", "ready")
-                            self.set_state("ready")
-                        self.set_index_status(db.status())
-                        result = {"status": "deleted"}
+                        if self._is_reindex_blocked(db):
+                            self.set_state("reindex_required")
+                            self.set_index_status(db.status())
+                            result = {"status": "reindex_required"}
+                        else:
+                            indexer.delete_file(str(params["path"]))
+                            if not db.status(failure_limit=1)["failures"]:
+                                db.set_config("index_state", "ready")
+                                self.set_state("ready")
+                            self.set_index_status(db.status())
+                            result = {"status": "deleted"}
                     elif operation.startswith("tool:"):
                         try:
                             result = asyncio.run(
@@ -417,6 +461,7 @@ class DuckVaultDaemon:
         self.server = _RpcServer(("127.0.0.1", 0), _RpcHandler)
         self.server.daemon_controller = self  # type: ignore[attr-defined]
         self._shutdown_started = False
+        self.version = _package_version()
 
     def dispatch(self, method: str, params: dict[str, object]) -> Any:
         if method == "health":
@@ -426,6 +471,7 @@ class DuckVaultDaemon:
                 "vault_id": self.layout.identity.vault_id,
                 "db_path": str(Path(self.db_path).expanduser().resolve()),
                 "protocol_version": RPC_PROTOCOL_VERSION,
+                "version": self.version,
             }
         if method == "shutdown":
             self.request_shutdown()
@@ -521,6 +567,8 @@ def ensure_daemon(
                 str(error.get("code", "DAEMON_FAILED")),
                 str(error.get("message", "DuckVault daemon initialization failed.")),
                 retryable=bool(error.get("retryable", False)),
+                hint=error.get("hint"),
+                next_action=error.get("next_action"),
             )
         running_db = health.get("db_path")
         if running_db is not None and Path(str(running_db)) != selected_db:

@@ -51,15 +51,36 @@ These tools are enforced via GitHub Actions on every push and pull request.
 
 ## 4. Core Components
 
-### 4.1 CLI (`cli.py`)
--   **Role**: Entry point and orchestrator.
+### 4.1 CLI (`cli.py`) — v1.0
+-   **Role**: Entry point and orchestrator. Explicit subcommands only:
+    `setup`, `init`, `serve`, `sync`, `status`, `doctor` (`--fix`/`--fix-dry-run`),
+    `list`, `remove`, `logs`, `config`, `update`, `daemon`, `migrate-legacy`,
+    `reindex`, `explain-ignore`, `visualize`. The pre-v0.4 bare form
+    `duckvault VAULT_PATH` is rejected with a migration hint.
 -   **Responsibilities**:
-    -   Argument parsing (vault path, DB path).
-    -   Default path handling: Sets default database and model cache to `~/.duckvault/`.
-    -   Shared Component Initialization: Initializes the `EmbeddingModel` instance to be shared across the system.
-    -   Logging configuration (all logs to `stderr`).
-    -   Lifecycle management: Initialize DB -> Full Sync -> Start Watcher -> Start MCP Server.
-    -   Visualization mode: Initialize DB -> Full Sync -> Write HTML/JSON -> Exit.
+    -   Argument parsing (vault path, advanced `--db-path`).
+    -   Per-vault layout under `~/.duckvault/vaults/<vault-id>/` (`vault_identity.py`);
+      model cache under `~/.duckvault/models/`.
+    -   `setup` composes prerequisite checks, preflight preview, initialization,
+      and MCP client registration (`client_config.py` adapters: safe JSON merge
+      with backups, absolute executable paths, per-vault server names).
+      When the vault daemon is running, setup synchronizes through that daemon.
+      Entries carry an explicit `--db-path` as an absolute path and preserve
+      configured `DUCKVAULT_HOME` and `DUCKVAULT_EMBEDDING_BACKEND` values.
+      JSON updates preserve POSIX file modes. New files and backups are private.
+    -   `remove` matches DuckVault commands for the requested vault. With
+      `--delete-db` it requires confirmation (`--yes` for JSON), stops the daemon,
+      acquires the startup and owner locks, verifies vault identity, and deletes
+      only the default DB and its WAL. Backups and custom DBs are retained.
+    -   `doctor` checks for local configuration, tokenizer and backend-specific
+      model files without loading the weights. This does not test inference.
+    -   Human-readable output by default; `--json` emits one machine document.
+    -   Logging configuration (all logs to `stderr`; library stdout banners are
+      suppressed in CLI-only contexts).
+    -   Lifecycle is **not** in-process: `serve` is a thin stdio proxy and the
+      per-vault daemon (`daemon.py`) owns DB, watcher, model, and MCP tools.
+    -   Visualization: pause daemon, export HTML/JSON read-only, restart daemon
+      (unless `--keep-stopped`).
 
 ### 4.2 Database Manager (`db_manager.py`)
 -   **Role**: Persistence layer.
@@ -180,15 +201,15 @@ Using the E5 model family requirements:
     1.  Encodes `query` with `query: ` prefix.
     2.  Executes SQL: `1 - (embedding <=> ?::FLOAT[])` for cosine similarity.
     3.  Filters by optional `tag` within the document metadata, supporting multiple JSON formats (arrays, strings, space-separated).
--   **Output**: Markdown formatted string containing:
-    -   File paths and similarity scores.
-    -   Obsidian URI link (`obsidian://open?vault=...`).
-    -   Chunk content.
+-   **Output**: Versioned structured data (`schema_version`, `tool`, `count`,
+    `items`) — never markdown. Each item contains `path`, `title`, `heading`,
+    `snippet`, `score`, `reason`, `metadata`, and an Obsidian URI link
+    (`obsidian://open?vault=...`). Empty results carry an additive `hint`.
 
 ### 7.2 `list_recent_notes(days: int)`
 -   **Process**:
-    1.  Queries `documents` table where `updated_at >= CURRENT_TIMESTAMP - (INTERVAL '1 day' * ?)`.
--   **Output**: List of file paths, last update timestamps, and Obsidian URI links.
+    1.  Queries `documents` table where `source_modified_at` is within the window.
+-   **Output**: Structured items with paths, `source_modified_at`, metadata, and Obsidian URI links.
 
 ### 7.3 Graph and OKF Tools
 
@@ -223,8 +244,9 @@ larger positive depths are supported.
 
 ## 9. Graph Visualization
 
-`duckvault VAULT_PATH --visualize` performs a normal full sync, writes an HTML
-viewer and JSON sidecar, then exits without starting the watcher or MCP server.
+`duckvault visualize VAULT_PATH [--output FILE] [--keep-stopped]` pauses the
+vault daemon, writes an HTML viewer and JSON sidecar from a read-only
+connection, then restarts the daemon unless `--keep-stopped` is given.
 
 ### 9.1 Canonical JSON
 

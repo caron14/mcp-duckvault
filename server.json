@@ -1,0 +1,38 @@
+{
+  "$schema": "https://static.modelcontextprotocol.io/schemas/2025-12-11/server.schema.json",
+  "name": "io.github.caron14/mcp-duckvault",
+  "title": "DuckVault-MCP",
+  "description": "Local vector & graph RAG MCP server for Obsidian vaults and Markdown notes. Offline after setup.",
+  "version": "1.0.0",
+  "websiteUrl": "https://github.com/caron14/mcp-duckvault",
+  "repository": {
+    "url": "https://github.com/caron14/mcp-duckvault",
+    "source": "github"
+  },
+  "packages": [
+    {
+      "registryType": "pypi",
+      "identifier": "mcp-duckvault",
+      "version": "1.0.0",
+      "transport": {
+        "type": "stdio"
+      },
+      "runtimeHint": "uv",
+      "runtimeArguments": [],
+      "packageArguments": [
+        {
+          "type": "positional",
+          "description": "Subcommand that runs the stdio MCP proxy",
+          "value": "serve",
+          "isRequired": true
+        },
+        {
+          "type": "positional",
+          "description": "Absolute path to the Obsidian/Markdown vault (run 'duckvault setup <vault>' first)",
+          "valueHint": "vault_path",
+          "isRequired": true
+        }
+      ]
+    }
+  ]
+}

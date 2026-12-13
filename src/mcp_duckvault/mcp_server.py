@@ -9,9 +9,11 @@ from typing import Any, Optional
 
 import duckdb
 from mcp.server.fastmcp import FastMCP
+from mcp.types import ToolAnnotations
 
+from .agent_guidance import SERVER_INSTRUCTIONS, register_prompts
 from .db_manager import DatabaseManager
-from .errors import DuckVaultError
+from .errors import DuckVaultError, with_hint
 from .graph_extractor import GraphExtractor
 from .graph_repository import GraphRepository
 from .indexer import EmbeddingModel
@@ -37,17 +39,21 @@ def _obsidian_uri(vault_name: str, path: str) -> str:
 def _required_text(name: str, value: str, *, maximum: int) -> str:
     normalized = value.strip()
     if not normalized:
-        raise DuckVaultError("INVALID_ARGUMENT", f"{name} must not be empty.")
+        raise with_hint(DuckVaultError("INVALID_ARGUMENT", f"{name} must not be empty."))
     if len(normalized) > maximum:
-        raise DuckVaultError("ARGUMENT_TOO_LARGE", f"{name} must be at most {maximum} characters.")
+        raise with_hint(
+            DuckVaultError("ARGUMENT_TOO_LARGE", f"{name} must be at most {maximum} characters.")
+        )
     return normalized
 
 
 def _bounded_int(name: str, value: int, *, minimum: int, maximum: int) -> int:
     if isinstance(value, bool) or not isinstance(value, int):
-        raise DuckVaultError("INVALID_ARGUMENT", f"{name} must be an integer.")
+        raise with_hint(DuckVaultError("INVALID_ARGUMENT", f"{name} must be an integer."))
     if not minimum <= value <= maximum:
-        raise DuckVaultError("INVALID_ARGUMENT", f"{name} must be between {minimum} and {maximum}.")
+        raise with_hint(
+            DuckVaultError("INVALID_ARGUMENT", f"{name} must be between {minimum} and {maximum}.")
+        )
     return value
 
 
@@ -85,14 +91,50 @@ def _snippet(content: str) -> str:
     return content[:MAX_SNIPPET_CHARS]
 
 
+EMPTY_HINTS = {
+    "search_notes": (
+        "No notes matched. Suggest rephrasing the query or dropping the tag "
+        "filter, and check get_index_status if the index may still be syncing."
+    ),
+    "hybrid_search_notes": (
+        "No notes matched. Suggest rephrasing the query or dropping the tag "
+        "filter, and check get_index_status if the index may still be syncing."
+    ),
+    "find_related_notes": (
+        "No related notes were found for this path. It may be new, isolated, "
+        "or not yet indexed; check get_index_status."
+    ),
+    "list_graph_neighbors": "No graph neighbours were found for this path.",
+    "search_okf_concepts": (
+        "No OKF concepts matched (OKF concepts are notes with a YAML "
+        "'type:' field). For ordinary notes, use search_notes instead."
+    ),
+    "explain_okf_concept": (
+        "No such OKF concept. Concept ids are vault-relative paths without "
+        "'.md'; use search_okf_concepts to list available concepts."
+    ),
+    "list_recent_notes": "No notes were modified in this period.",
+}
+
+
 def _result(tool: str, items: list[dict[str, Any]], **extra: object) -> dict[str, object]:
-    return {
+    result: dict[str, object] = {
         "schema_version": TOOL_SCHEMA_VERSION,
         "tool": tool,
         "count": len(items),
         "items": items,
         **extra,
     }
+    if not items and tool in EMPTY_HINTS:
+        result["hint"] = EMPTY_HINTS[tool]
+    return result
+
+
+def _title_for(path: str, heading: str | None) -> str:
+    if heading:
+        return heading
+    stem = path.rsplit("/", 1)[-1]
+    return stem[:-3] if stem.lower().endswith(".md") else stem
 
 
 def _vector_search(
@@ -123,6 +165,7 @@ def _vector_search(
         parsed_metadata = json.loads(metadata) if isinstance(metadata, str) else metadata
         documents[path] = {
             "path": path,
+            "title": _title_for(path, _heading(content)),
             "heading": _heading(content),
             "snippet": _snippet(content),
             "score": float(similarity),
@@ -142,8 +185,10 @@ def create_mcp_server(
     manage_connection: bool | None = None,
 ) -> FastMCP:
     """Create retrieval tools that return versioned, bounded structured data."""
-    mcp = FastMCP("DuckVault-MCP")
-    vault_name = os.path.basename(os.path.abspath(vault_path))
+    mcp = FastMCP("DuckVault-MCP", instructions=SERVER_INSTRUCTIONS)
+    register_prompts(mcp)
+    vault_root = os.path.realpath(vault_path)
+    vault_name = os.path.basename(vault_root)
     owns_connection = (
         db_manager.db_path != ":memory:" if manage_connection is None else manage_connection
     )
@@ -160,11 +205,92 @@ def create_mcp_server(
     def link(path: str) -> str:
         return _obsidian_uri(vault_name, path)
 
-    @mcp.tool()
+    def resolve_note_path(raw: str) -> str:
+        """Normalise agent-supplied paths to a vault-relative POSIX path.
+
+        Accepts absolute paths inside the vault, a ``doc:`` prefix, Windows
+        separators, a leading vault-name segment, a path without ``.md``,
+        and a unique basename. Ambiguous basenames and paths outside the
+        vault are errors with actionable hints (never silently guessed).
+        """
+        candidate = raw.strip()
+        if candidate.startswith("doc:"):
+            candidate = candidate[4:]
+        candidate_native = candidate.replace("\\", os.sep)
+        # Absolute path inside the vault -> relative.
+        is_absolute = (
+            candidate.startswith("/")
+            or os.path.isabs(candidate_native)
+            or (len(candidate) > 1 and candidate[1] == ":")
+        )
+        if is_absolute:
+            absolute = os.path.realpath(candidate_native)
+            try:
+                common = os.path.commonpath([vault_root, absolute])
+            except ValueError:
+                common = ""
+            if common != vault_root:
+                raise with_hint(
+                    DuckVaultError(
+                        "INVALID_ARGUMENT",
+                        f"Path is outside the vault: {raw}",
+                        hint=(
+                            "Use a vault-relative path such as "
+                            "'notes/project.md', or a unique file name."
+                        ),
+                    )
+                )
+            candidate = os.path.relpath(absolute, vault_root).replace(os.sep, "/")
+        else:
+            candidate = candidate.replace("\\", "/")
+        normalized = GraphExtractor.normalize_path(candidate)
+        if db.conn is None or not db._table_exists("documents"):
+            return normalized
+        candidates = [normalized]
+        if not is_absolute and normalized.startswith(vault_name + "/"):
+            candidates.append(normalized[len(vault_name) + 1 :])
+        for path in candidates:
+            if db.conn.execute("SELECT 1 FROM documents WHERE path = ?", [path]).fetchone():
+                return path
+            if (
+                not path.lower().endswith(".md")
+                and db.conn.execute(
+                    "SELECT 1 FROM documents WHERE path = ?", [f"{path}.md"]
+                ).fetchone()
+            ):
+                return f"{path}.md"
+        normalized = candidates[-1]
+        if not is_absolute and "/" not in normalized:
+            paths = [row[0] for row in db.conn.execute("SELECT path FROM documents").fetchall()]
+            basename = normalized.casefold()
+            candidate_names = {basename}
+            if not basename.endswith(".md"):
+                candidate_names.add(f"{basename}.md")
+            matches = [p for p in paths if p.rsplit("/", 1)[-1].casefold() in candidate_names]
+            if len(matches) == 1:
+                return matches[0]
+            if len(matches) > 1:
+                raise with_hint(
+                    DuckVaultError(
+                        "INVALID_ARGUMENT",
+                        f"Ambiguous file name '{basename}' matches multiple notes: "
+                        + ", ".join(sorted(matches)[:5]),
+                        hint="Pass the full vault-relative path to disambiguate.",
+                    )
+                )
+        return normalized
+
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def search_notes(
         query: str, tag: Optional[str] = None, limit: int = 5
     ) -> dict[str, object]:
-        """Search notes using vector similarity and an exact normalized tag."""
+        """Search the vault by meaning (start here for most questions).
+
+        Use when the user asks what their notes say about a topic.
+        ``tag`` is forgiving: "#Work", "work" and "WORK" are equivalent,
+        and both "tag:" and "tags:" frontmatter are recognised.
+        Example: search_notes(query="project deadline decisions", limit=5).
+        """
         query = _required_text("query", query, maximum=MAX_QUERY_CHARS)
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
         normalized_tag = _normalize_tag(tag) if tag else None
@@ -183,9 +309,13 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def list_recent_notes(days: int = 7, limit: int = 20) -> dict[str, object]:
-        """List notes by their source filesystem modification timestamp."""
+        """List notes I wrote recently, by file modification time.
+
+        Use for "what have I been working on?" questions. Days are counted
+        from today backwards on the files' own timestamps.
+        """
         days = _bounded_int("days", days, minimum=0, maximum=MAX_DAYS)
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
         connect()
@@ -219,15 +349,21 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def find_related_notes(path: str, depth: int = 1, limit: int = 10) -> dict[str, object]:
-        """Find document-like nodes related through graph edges."""
+        """Find notes related to one specific note (links, tags, folders).
+
+        ``path`` should be vault-relative (e.g. "notes/project.md");
+        absolute in-vault paths, a "doc:" prefix, a missing ".md", and a
+        unique file name are accepted too. Example:
+        find_related_notes(path="project.md").
+        """
         path = _required_text("path", path, maximum=MAX_PATH_CHARS)
         depth = _bounded_int("depth", depth, minimum=1, maximum=MAX_DEPTH)
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
-        normalized = GraphExtractor.normalize_path(path)
         connect()
         try:
+            normalized = resolve_note_path(path)
             neighbors = GraphRepository(db).find_neighbors(
                 normalized, depth=depth, limit=min(limit * 5, MAX_RESULTS * 5)
             )
@@ -251,6 +387,8 @@ def create_mcp_server(
                 if len(items) >= limit:
                     break
             return _result("find_related_notes", items, path=normalized, depth=depth)
+        except DuckVaultError:
+            raise
         except Exception as exc:
             logger.error("Related-note search failed (%s)", type(exc).__name__)
             raise DuckVaultError(
@@ -259,17 +397,23 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def list_graph_neighbors(path: str, depth: int = 1, limit: int = 20) -> dict[str, object]:
-        """List graph nodes neighboring a Markdown note."""
+        """Show everything connected to a note: headings, tags, links, folders.
+
+        Use when the user asks what a note connects to, beyond other notes.
+        ``path`` accepts the same forms as find_related_notes.
+        """
         path = _required_text("path", path, maximum=MAX_PATH_CHARS)
         depth = _bounded_int("depth", depth, minimum=1, maximum=MAX_DEPTH)
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
-        normalized = GraphExtractor.normalize_path(path)
         connect()
         try:
+            normalized = resolve_note_path(path)
             items = GraphRepository(db).find_neighbors(normalized, depth=depth, limit=limit)
             return _result("list_graph_neighbors", items, path=normalized, depth=depth)
+        except DuckVaultError:
+            raise
         except Exception as exc:
             logger.error("Neighbor listing failed (%s)", type(exc).__name__)
             raise DuckVaultError(
@@ -278,14 +422,18 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def hybrid_search_notes(
         query: str,
         tag: Optional[str] = None,
         limit: int = 5,
         graph_depth: int = 1,
     ) -> dict[str, object]:
-        """Combine document-deduplicated vector results with graph expansion."""
+        """Search by meaning, then widen through links to related notes.
+
+        Use when the user wants both direct matches and connected notes
+        ("and anything related"). Otherwise search_notes is simpler.
+        """
         query = _required_text("query", query, maximum=MAX_QUERY_CHARS)
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
         graph_depth = _bounded_int("graph_depth", graph_depth, minimum=1, maximum=MAX_DEPTH)
@@ -318,6 +466,7 @@ def create_mcp_server(
                         note_path,
                         {
                             "path": note_path,
+                            "title": _title_for(note_path, None),
                             "heading": None,
                             "snippet": "",
                             "metadata": {},
@@ -341,6 +490,7 @@ def create_mcp_server(
                 for note_path, content in rows:
                     documents[note_path]["snippet"] = _snippet(content)
                     documents[note_path]["heading"] = _heading(content)
+                    documents[note_path]["title"] = _title_for(note_path, _heading(content))
             for item in documents.values():
                 item["score"] = 0.7 * item["vector_score"] + 0.3 * item["graph_score"]
                 item["link"] = link(item["path"])
@@ -362,13 +512,17 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def search_okf_concepts(
         okf_type: Optional[str] = None,
         tag: Optional[str] = None,
         limit: int = 20,
     ) -> dict[str, object]:
-        """Search OKF concept documents by exact type and tag."""
+        """List structured OKF concept notes (notes with a YAML ``type:``).
+
+        Only for vaults that use OKF frontmatter; for ordinary notes use
+        search_notes instead.
+        """
         limit = _bounded_int("limit", limit, minimum=1, maximum=MAX_RESULTS)
         connect()
         try:
@@ -384,9 +538,13 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def explain_okf_concept(concept_id: str) -> dict[str, object]:
-        """Return one OKF concept and its graph relationships."""
+        """Explain one OKF concept: metadata, resources, citations, relations.
+
+        ``concept_id`` is the vault-relative path without ".md"
+        (e.g. "concepts/attention"). Only for OKF vaults.
+        """
         concept_id = _required_text("concept_id", concept_id, maximum=MAX_PATH_CHARS)
         connect()
         try:
@@ -403,11 +561,13 @@ def create_mcp_server(
         finally:
             close()
 
-    @mcp.tool()
+    @mcp.tool(annotations=ToolAnnotations(readOnlyHint=True, idempotentHint=True))
     async def get_index_status(
         include_failures: bool = False, failure_limit: int = 100
     ) -> dict[str, object]:
-        """Return index completeness and the most recent synchronization result."""
+        """Is the index ready, syncing, or degraded? Call this when search
+        results are empty or an error mentions readiness, before giving up.
+        """
         failure_limit = _bounded_int("failure_limit", failure_limit, minimum=0, maximum=MAX_RESULTS)
         connect()
         try:

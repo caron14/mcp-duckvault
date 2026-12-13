@@ -1,6 +1,6 @@
 [project]
 name = "mcp-duckvault"
-version = "0.4.0"
+version = "1.0.0"
 description = "DuckVault-MCP: local vector and visual graph RAG for Markdown and OKF"
 readme = "README.md"
 license = "MIT"
@@ -10,7 +10,7 @@ authors = [
     { name = "caron14", email = "caron14@users.noreply.github.com" }
 ]
 classifiers = [
-    "Development Status :: 4 - Beta",
+    "Development Status :: 5 - Production/Stable",
     "Environment :: Console",
     "License :: OSI Approved :: MIT License",
     "Operating System :: OS Independent",
@@ -34,6 +34,10 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+onnx = [
+    "sentence-transformers[onnx]>=5.4.0",
+    "onnxruntime>=1.20,<2",
+]
 dev = [
     "black>=24.0.0",
     "isort>=5.13.0",
@@ -45,6 +49,8 @@ dev = [
 Homepage = "https://github.com/caron14/mcp-duckvault"
 Repository = "https://github.com/caron14/mcp-duckvault"
 Issues = "https://github.com/caron14/mcp-duckvault/issues"
+Documentation = "https://github.com/caron14/mcp-duckvault/blob/main/docs/getting-started.md"
+Changelog = "https://github.com/caron14/mcp-duckvault/blob/main/CHANGELOG.md"
 
 [project.scripts]
 duckvault = "mcp_duckvault.cli:main"

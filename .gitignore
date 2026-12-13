@@ -10,10 +10,11 @@ wheels/
 .venv
 
 #
+CLAUDE.md
+AGENT.md
 PROMPT.md
 REQUIREMENT.md
 TODO.md
-USAGE.md
 VALIDATION.md
 vault.db
 vault.db.wal
