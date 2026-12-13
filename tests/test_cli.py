@@ -24,7 +24,7 @@ def test_cli_requires_explicit_subcommand(tmp_path):
     result = CliRunner().invoke(cli.main, [str(vault)])
 
     assert result.exit_code == 2
-    assert "No such command" in result.output
+    assert "duckvault setup" in result.output
 
 
 def test_sync_json_uses_exit_two_for_partial_result(tmp_path, monkeypatch):

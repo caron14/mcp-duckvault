@@ -72,3 +72,23 @@ jobs:
           uv pip install --python "$smoke_env/bin/python" "$wheel_path"
           uv run python .github/scripts/wheel_smoke.py \
             "$smoke_env/bin/duckvault" "$(uv version --short)"
+
+  setup-e2e:
+    name: Clean-room setup E2E (ubuntu-latest, Python 3.13)
+    timeout-minutes: 20
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: astral-sh/setup-uv@v5
+        with:
+          enable-cache: true
+      - run: uv python install 3.13
+      - run: uv build
+      - name: Install clean wheel and run duckvault setup end to end
+        shell: bash
+        run: |
+          wheel_path="$(find dist -name '*.whl' -print -quit)"
+          smoke_env="${RUNNER_TEMP}/duckvault-setup-e2e"
+          uv venv "$smoke_env" --python 3.13
+          uv pip install --python "$smoke_env/bin/python" "$wheel_path"
+          uv run python .github/scripts/setup_smoke.py "$smoke_env/bin/duckvault"

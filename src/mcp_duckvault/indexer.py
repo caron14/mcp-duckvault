@@ -48,6 +48,7 @@ class EmbeddingModel:
         model_name: str = "intfloat/multilingual-e5-small",
         *,
         allow_download: bool = True,
+        backend: str | None = None,
     ):
         """Initializes the EmbeddingModel with a specific pre-trained model.
 
@@ -55,7 +56,15 @@ class EmbeddingModel:
             model_name (str): The name of the model to load from HuggingFace
                 or a local path. Defaults to "intfloat/multilingual-e5-small".
         """
-        self.model_name = model_name
+        self.repo_id = model_name
+        chosen = (backend or os.environ.get("DUCKVAULT_EMBEDDING_BACKEND") or "torch").casefold()
+        if chosen not in {"torch", "onnx", "openvino"}:
+            raise ValueError(f"Unsupported embedding backend: {chosen!r}")
+        self.backend = chosen
+        # Non-default backends get a distinct model id so the index
+        # signature changes and a reindex is triggered instead of silently
+        # mixing vectors produced by a different runtime.
+        self.model_name = model_name if chosen == "torch" else f"{model_name}#{chosen}"
         self.allow_download = allow_download
         self._model = None
         # Default dimension for the e5-small model family to allow lazy loading
@@ -74,17 +83,17 @@ class EmbeddingModel:
             cache_folder = os.environ.get("SENTENCE_TRANSFORMERS_HOME")
             try:
                 local_model = (
-                    self.model_name
-                    if os.path.isdir(self.model_name)
+                    self.repo_id
+                    if os.path.isdir(self.repo_id)
                     else snapshot_download(
-                        repo_id=self.model_name,
+                        repo_id=self.repo_id,
                         cache_dir=cache_folder,
                         local_files_only=True,
                     )
                 )
                 # Loading by resolved snapshot path avoids model-card/API checks that
                 # some sentence-transformers versions perform for a Hub ID.
-                self._model = SentenceTransformer(local_model, local_files_only=True)
+                self._model = SentenceTransformer(local_model, local_files_only=True, backend=self.backend)  # type: ignore[arg-type]
                 logger.info(f"Loaded {self.model_name} from local cache.")
             except Exception:
                 if not self.allow_download:
@@ -93,7 +102,7 @@ class EmbeddingModel:
                 logger.info(
                     f"Model not found locally. Downloading {self.model_name} from HuggingFace..."
                 )
-                self._model = SentenceTransformer(self.model_name, cache_folder=cache_folder)
+                self._model = SentenceTransformer(self.repo_id, cache_folder=cache_folder, backend=self.backend)  # type: ignore[arg-type]
         return self._model
 
     @property

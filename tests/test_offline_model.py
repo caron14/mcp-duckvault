@@ -18,4 +18,4 @@ def test_embedding_model_can_disable_download(monkeypatch):
 
     with pytest.raises(OSError):
         model.encode(["query"])
-    assert calls == [{"local_files_only": True}]
+    assert calls == [{"local_files_only": True, "backend": "torch"}]

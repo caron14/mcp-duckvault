@@ -73,6 +73,10 @@ def test_empty_search_result_uses_the_same_schema(tmp_path, database_factory):
         "items": [],
         "query": "nothing",
         "tag": None,
+        "hint": (
+            "No notes matched. Suggest rephrasing the query or dropping the tag "
+            "filter, and check get_index_status if the index may still be syncing."
+        ),
     }
 
 
